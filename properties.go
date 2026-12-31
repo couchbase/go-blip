@@ -15,6 +15,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 )
 
@@ -44,9 +45,13 @@ func (properties *Properties) Decode(reader io.Reader) error {
 	if length == 0 {
 		return nil
 	}
-	body := make([]byte, length)
-	if _, err := io.ReadFull(reader, body); err != nil {
+	body, err := io.ReadAll(io.LimitReader(reader, int64(min(length, math.MaxInt64))))
+	if err != nil {
 		return err
+	} else if len(body) == 0 {
+		return io.EOF
+	} else if uint64(len(body)) < length {
+		return io.ErrUnexpectedEOF
 	}
 
 	if body[length-1] != 0 {

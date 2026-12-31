@@ -11,16 +11,25 @@ licenses/APL2.txt.
 package blip
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
 	"expvar"
 	"fmt"
+	"hash/crc32"
 	"log"
+	"math/rand"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -246,4 +255,139 @@ func BenchmarkMessage(b *testing.B) {
 		_ = request.Response()
 
 	}
+}
+
+// startTestServer runs a BLIP server for the duration of the test, and returns its URL and a channel of its fatal errors.
+func startTestServer(t *testing.T, serverCtx *Context) (string, <-chan error) {
+	fatalErrors := make(chan error, 1)
+	serverCtx.FatalErrorHandler = func(err error) { fatalErrors <- err }
+	server := httptest.NewServer(serverCtx.WebSocketServer())
+	t.Cleanup(server.Close)
+	return "ws" + strings.TrimPrefix(server.URL, "http"), fatalErrors
+}
+
+func TestMaxMessageSize(t *testing.T) {
+	const (
+		maxMessageSize = 100 * 1024
+		sizeProfile    = "size"
+		bodyProfile    = "body"
+	)
+	random := make([]byte, 2*maxMessageSize)
+	_, _ = rand.New(rand.NewSource(1)).Read(random)
+	zeros := make([]byte, 100*maxMessageSize)
+
+	testCases := []struct {
+		name           string
+		maxMessageSize int
+		body           []byte
+		closed         bool
+	}{
+		{name: "empty", maxMessageSize: maxMessageSize},
+		{name: "one frame", maxMessageSize: maxMessageSize, body: random[:100]},
+		{name: "many frames", maxMessageSize: maxMessageSize, body: random[:maxMessageSize-100]},
+		{name: "zeros", maxMessageSize: maxMessageSize, body: zeros[:maxMessageSize-100]},
+		{name: "many frames above max", maxMessageSize: maxMessageSize, body: random, closed: true},
+		{name: "zeros above max", maxMessageSize: maxMessageSize, body: zeros, closed: true},
+		{name: "no max", body: zeros},
+	}
+	for _, tc := range testCases {
+		for _, compressed := range []bool{true, false} {
+			for _, profile := range []string{sizeProfile, bodyProfile} {
+				t.Run(fmt.Sprintf("%s compressed=%t %s", tc.name, compressed, profile), func(t *testing.T) {
+					limitedOptions := ContextOptions{ProtocolIds: defaultContextOptions.ProtocolIds, MaxMessageSize: tc.maxMessageSize}
+					serverOptions, clientOptions := limitedOptions, defaultContextOptions
+					if profile == bodyProfile {
+						serverOptions, clientOptions = clientOptions, serverOptions
+					}
+					serverCtx, err := NewContext(serverOptions)
+					require.NoError(t, err)
+					handled := make(chan struct{}, 2)
+					serverCtx.HandlerForProfile[sizeProfile] = func(request *Message) {
+						handled <- struct{}{}
+						body, err := request.Body()
+						assert.NoError(t, err)
+						request.Response().SetBody([]byte(strconv.Itoa(len(body))))
+					}
+					serverCtx.HandlerForProfile[bodyProfile] = func(request *Message) {
+						response := request.Response()
+						response.SetCompressed(compressed)
+						response.SetBody(tc.body)
+					}
+					url, fatalErrors := startTestServer(t, serverCtx)
+
+					clientCtx, err := NewContext(clientOptions)
+					require.NoError(t, err)
+					clientClosed := make(chan struct{})
+					clientCtx.OnExitCallback = func() { close(clientClosed) }
+					sender, err := clientCtx.Dial(url)
+					require.NoError(t, err)
+					defer sender.Close()
+
+					request := NewRequest()
+					request.SetProfile(profile)
+					request.SetCompressed(compressed)
+					expected := tc.body
+					if profile == sizeProfile {
+						request.SetBody(tc.body)
+						expected = []byte(strconv.Itoa(len(tc.body)))
+					}
+					require.True(t, sender.Send(request))
+
+					if !tc.closed {
+						body, err := request.Response().Body()
+						require.NoError(t, err)
+						require.True(t, bytes.Equal(expected, body))
+						return
+					}
+					select {
+					case <-clientClosed:
+					case <-time.After(20 * time.Second):
+						require.Fail(t, "connection was not closed")
+					}
+					if profile == sizeProfile {
+						require.True(t, errors.Is(<-fatalErrors, ErrMessageTooLarge))
+						require.Empty(t, handled)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestIncompleteRequest ensures that a request is only handled once all of its frames are received.
+func TestIncompleteRequest(t *testing.T) {
+	serverCtx, err := NewContext(defaultContextOptions)
+	require.NoError(t, err)
+	handled := make(chan string, 2)
+	serverCtx.DefaultHandler = func(request *Message) {
+		body, _ := request.Body()
+		handled <- string(body)
+	}
+	url, _ := startTestServer(t, serverCtx)
+	conn, _, err := websocket.Dial(context.Background(), url, &websocket.DialOptions{Subprotocols: serverCtx.SupportedSubProtocols})
+	require.NoError(t, err)
+
+	asyncReaders := func() int64 {
+		if count, ok := goblipExpvar.Get("goroutines_async_read").(*expvar.Int); ok {
+			return count.Value()
+		}
+		return 0
+	}
+	initialReaders := asyncReaders()
+	checksum := crc32.NewIEEE()
+	sendFrame := func(number byte, flags frameFlags, data string) {
+		_, _ = checksum.Write([]byte(data))
+		frame := append([]byte{number, byte(flags)}, data...)
+		frame = binary.BigEndian.AppendUint32(frame, checksum.Sum32())
+		require.NoError(t, conn.Write(context.Background(), websocket.MessageBinary, frame))
+	}
+	requestFlags := frameFlags(RequestType) | kNoReply
+	sendFrame(1, requestFlags|kMoreComing, "\x00first ")
+	sendFrame(2, requestFlags|kMoreComing, "\x00second ")
+	sendFrame(1, requestFlags, "request")
+	require.NoError(t, conn.Close(websocket.StatusNormalClosure, ""))
+
+	require.Equal(t, "first request", <-handled)
+	require.Eventually(t, func() bool { return asyncReaders() <= initialReaders }, 10*time.Second, 10*time.Millisecond)
+	require.Empty(t, handled)
 }

@@ -363,7 +363,7 @@ func (m *Message) Decode(reader io.Reader) error {
 
 // Returns a write stream to write the incoming message's content into. When the stream is closed,
 // the message will deliver itself.
-func (m *Message) asyncRead(onComplete func(error)) io.WriteCloser {
+func (m *Message) asyncRead(onComplete func(error)) *io.PipeWriter {
 
 	reader, writer := io.Pipe()
 	m.reader = reader

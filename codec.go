@@ -134,7 +134,8 @@ func (d *decompressor) passthrough(input []byte, checksum *uint32) ([]byte, erro
 	return input, nil
 }
 
-func (d *decompressor) decompress(input []byte, checksum uint32) ([]byte, error) {
+// decompress inflates a frame, and returns ErrMessageTooLarge if the output is larger than maxOutput bytes.
+func (d *decompressor) decompress(input []byte, checksum uint32, maxOutput int) ([]byte, error) {
 	// Decompressing (inflating) all the available input data is made difficult by Go's implemen-
 	// tation, which operates on an input stream. If the Reader ever tries to read past the end of
 	// available input it will get an EOF from the Buffer, which it treats as an error condition,
@@ -169,6 +170,9 @@ func (d *decompressor) decompress(input []byte, checksum uint32) ([]byte, error)
 		} else if n == 0 {
 			// Nothing more to read; since checksum didn't match (above), fail:
 			return nil, fmt.Errorf("Invalid checksum %x; should be %x", d.getChecksum(), checksum)
+		}
+		if n > maxOutput-d.outputBuf.Len() {
+			return nil, ErrMessageTooLarge
 		}
 		_, _ = d.checksum.Write(d.buffer[0:n]) // Update checksum (no error possible)
 

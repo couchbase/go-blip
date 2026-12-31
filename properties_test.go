@@ -60,6 +60,7 @@ func TestReadBadProperties(t *testing.T) {
 		{"\x0CX\x00Y\x00Foo\x00Bar\x00", ""},
 		{"\x14X\x00Y\x00Foo\x00Bar\x00Foo\x00Zog\x00", "Duplicate property name \"Foo\""},
 
+		{"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01X\x00", "unexpected EOF"},
 		{"\x02hi", "Invalid properties (not NUL-terminated)"},
 		{"\x02h\x00", "Odd number of strings in properties"},
 	}
