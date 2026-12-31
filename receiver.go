@@ -13,9 +13,11 @@ package blip
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -25,10 +27,17 @@ import (
 
 const checksumLength = 4
 
+// ErrMessageTooLarge is the error when an incoming message is larger than ContextOptions.MaxMessageSize.
+var ErrMessageTooLarge = errors.New("message exceeds maximum size")
+
+// errIncompleteRequest is the read error of a request when the connection closes before its last frame.
+var errIncompleteRequest = errors.New("connection closed before the request was complete")
+
 type msgStreamer struct {
 	message      *Message
-	writer       io.WriteCloser
-	bytesWritten uint64
+	writer       *io.PipeWriter
+	bytesWritten uint64 // Number of bytes received, as counted by ACKs
+	decodedSize  int    // Number of bytes received after decompression
 }
 
 type msgStreamerMap map[MessageNumber]*msgStreamer
@@ -75,11 +84,11 @@ func (r *receiver) receiveLoop() error {
 		// Receive the next raw WebSocket frame:
 		_, frame, err := r.conn.Read(r.context.GetCancelCtx())
 		if err != nil {
-			if isCloseError(err) {
+			if parseErr := errorFromChannel(r.parseError); parseErr != nil {
+				err = parseErr
+			} else if isCloseError(err) {
 				// lower log level for close
 				r.context.logFrame("receiveLoop stopped: %v", err)
-			} else if parseErr := errorFromChannel(r.parseError); parseErr != nil {
-				err = parseErr
 			} else {
 				r.context.log("Error: receiveLoop exiting with WebSocket error: %v", err)
 			}
@@ -113,10 +122,17 @@ func (r *receiver) parseLoop() {
 	for frame := range r.channel {
 		r.context.bytesReceived.Add(uint64(len(frame)))
 		if err := r.handleIncomingFrame(frame); err != nil {
+			// Discard any other frames, so that receiveLoop isn't blocked on the channel and can exit
+			go func() {
+				for range r.channel {
+				}
+			}()
+			r.abortPendingRequests()
 			r.fatalError(err)
 			break
 		}
 	}
+	r.abortPendingRequests()
 
 	r.context.logFrame("parseLoop stopped")
 	returnDecompressor(r.frameDecoder)
@@ -126,16 +142,28 @@ func (r *receiver) parseLoop() {
 func (r *receiver) fatalError(err error) {
 	r.context.log("Error: parseLoop closing socket due to error: %v", err)
 	r.parseError <- err
-	r.stop()
+	// This is called by parseLoop, so it can't wait for parseLoop to finish. The sender stops the receiver after receiveLoop exits.
+	r.close()
 }
 
 func (r *receiver) stop() {
-
-	r.closePendingResponses()
-
-	_ = r.conn.Close(websocket.StatusNormalClosure, "")
-
+	r.close()
 	waitForZeroActiveGoroutines(r.context, &r.activeGoroutines)
+}
+
+func (r *receiver) close() {
+	r.closePendingResponses()
+	_ = r.conn.Close(websocket.StatusNormalClosure, "")
+}
+
+// abortPendingRequests releases the goroutines that are reading requests which will not receive any more frames.
+func (r *receiver) abortPendingRequests() {
+	r.pendingMutex.Lock()
+	defer r.pendingMutex.Unlock()
+	for number, msgStreamer := range r.pendingRequests {
+		_ = msgStreamer.writer.CloseWithError(errIncompleteRequest)
+		delete(r.pendingRequests, number)
+	}
 }
 
 func (r *receiver) closePendingResponses() {
@@ -204,12 +232,17 @@ func (r *receiver) handleIncomingFrame(frame []byte) error {
 
 		// Read/decompress the body of the frame:
 		var body []byte
+		remainingSize := r.remainingMessageSize(requestNumber, msgType)
 		if flags&kCompressed != 0 {
-			body, err = r.frameDecoder.decompress(r.frameBuffer.Bytes(), checksum)
+			body, err = r.frameDecoder.decompress(r.frameBuffer.Bytes(), checksum, remainingSize)
+		} else if r.frameBuffer.Len() > remainingSize {
+			err = ErrMessageTooLarge
 		} else {
 			body, err = r.frameDecoder.passthrough(r.frameBuffer.Bytes(), &checksum)
 		}
-		if err != nil {
+		if errors.Is(err, ErrMessageTooLarge) {
+			return fmt.Errorf("%s: %w (%d bytes)", frameString(requestNumber, flags), err, r.context.maxMessageSize)
+		} else if err != nil {
 			r.context.log("Error receiving frame %s: %v. Raw frame = <%x>",
 				frameString(requestNumber, flags), err, frame)
 			return err
@@ -217,6 +250,23 @@ func (r *receiver) handleIncomingFrame(frame []byte) error {
 
 		return r.processFrame(requestNumber, flags, body, frameSize)
 	}
+}
+
+// remainingMessageSize returns how many more decompressed bytes the given message can receive.
+func (r *receiver) remainingMessageSize(number MessageNumber, msgType MessageType) int {
+	if r.context.maxMessageSize <= 0 {
+		return math.MaxInt
+	}
+	r.pendingMutex.Lock()
+	defer r.pendingMutex.Unlock()
+	pending := r.pendingResponses
+	if msgType == RequestType {
+		pending = r.pendingRequests
+	}
+	if msgStream := pending[number]; msgStream != nil {
+		return r.context.maxMessageSize - msgStream.decodedSize
+	}
+	return r.context.maxMessageSize
 }
 
 func (r *receiver) processFrame(requestNumber MessageNumber, flags frameFlags, frame []byte, frameSize int) error {
@@ -237,6 +287,7 @@ func (r *receiver) processFrame(requestNumber MessageNumber, flags frameFlags, f
 
 	// Write the decoded frame body to the stream:
 	if msgStream != nil {
+		msgStream.decodedSize += len(frame)
 		if _, err := writeFull(frame, msgStream.writer); err != nil {
 			return err
 		} else if complete {
@@ -272,7 +323,9 @@ func (r *receiver) getPendingRequest(requestNumber MessageNumber, flags frameFla
 		msgStream = &msgStreamer{
 			message: request,
 			writer: request.asyncRead(func(err error) {
-				r.context.dispatchRequest(request, r.sender)
+				if !errors.Is(err, errIncompleteRequest) {
+					r.context.dispatchRequest(request, r.sender)
+				}
 				atomic.AddInt32(&r.activeGoroutines, -1)
 			}),
 		}
@@ -308,7 +361,7 @@ func (r *receiver) getPendingResponse(requestNumber MessageNumber, flags frameFl
 
 // pendingResponses is accessed from both the receiveLoop goroutine and the sender's goroutine,
 // so it needs synchronization.
-func (r *receiver) awaitResponse(request *Message, writer io.WriteCloser) {
+func (r *receiver) awaitResponse(request *Message, writer *io.PipeWriter) {
 	r.pendingMutex.Lock()
 	defer r.pendingMutex.Unlock()
 	number := request.number

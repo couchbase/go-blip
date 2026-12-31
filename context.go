@@ -68,6 +68,8 @@ type Context struct {
 	bytesSent     atomic.Uint64 // Number of bytes sent
 	bytesReceived atomic.Uint64 // Number of bytes received
 
+	maxMessageSize int // Max size of an incoming message after decompression (if >0)
+
 	cancelCtx context.Context // When cancelled, closes all connections.  Terminates receiveLoop(s), which triggers sender and parseLoop stop
 }
 
@@ -89,6 +91,9 @@ type ContextOptions struct {
 	// Cancellation context.  If specified, when context is cancelled the websocket connect will be closed,
 	// by terminating receiveLoop (which triggers sender and parseLoop stop).  This will not send a close message.
 	CancelCtx context.Context
+	// Max size in bytes of an incoming message's properties and body after decompression (if >0). The connection is closed
+	// if the peer sends a larger message.
+	MaxMessageSize int
 }
 
 // Creates a new Context with an empty dispatch table.
@@ -112,6 +117,7 @@ func NewContextCustomID(id string, opts ContextOptions) (*Context, error) {
 		SupportedSubProtocols: formatWebSocketSubProtocols(opts.ProtocolIds...),
 		origin:                opts.Origin,
 		cancelCtx:             opts.CancelCtx,
+		maxMessageSize:        opts.MaxMessageSize,
 	}, nil
 }
 

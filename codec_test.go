@@ -13,6 +13,7 @@ package blip
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"math/rand"
 	"testing"
 
@@ -65,7 +66,7 @@ func TestCompressDecompressManySizes(t *testing.T) {
 func TestDecompressInvalidInput(t *testing.T) {
 	ctx := TestLogContext{silent: true}
 	decompressor := getDecompressor(&ctx)
-	decompressedBytes, err := decompressor.decompress([]byte("junk_input"), 2)
+	decompressedBytes, err := decompressor.decompress([]byte("junk_input"), 2, math.MaxInt)
 	assert.True(t, err != nil)
 	assert.True(t, len(decompressedBytes) == 0)
 	assert.True(t, ctx.count > 0)
@@ -80,7 +81,7 @@ func TestDecompressInvalidChecksum(t *testing.T) {
 	compressedData, checksum := testCompressData(t, []byte("uncompressed"))
 
 	decompressor := getDecompressor(&ctx)
-	decompressedBytes, err := decompressor.decompress([]byte(compressedData), checksum*2)
+	decompressedBytes, err := decompressor.decompress([]byte(compressedData), checksum*2, math.MaxInt)
 	assert.True(t, err != nil)
 	assert.True(t, len(decompressedBytes) == 0)
 	assert.True(t, ctx.count > 0)
@@ -113,7 +114,7 @@ func testCompressDecompress(t *testing.T, dataToCompress []byte) {
 
 	// Decompress it
 	decompressor := getDecompressor(&TestLogContext{})
-	decompressedBytes, err := decompressor.decompress(compressedData, checksum)
+	decompressedBytes, err := decompressor.decompress(compressedData, checksum, math.MaxInt)
 	returnDecompressor(decompressor)
 	if err != nil {
 		t.Errorf("Error decompressing <%x> of size %d.  Error: %v", compressedData, len(compressedData), err)
